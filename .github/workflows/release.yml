@@ -188,51 +188,47 @@ jobs:
         run: |
           OWNER="${{ steps.owner.outputs.value }}"
           VERSION="${{ steps.version.outputs.version }}"
-          mkdir -p package/images
+          mkdir -p package-compose/images package-allinone/images
           echo "Saving backend image (with bundled offline assets)..."
           docker save \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.BACKEND_IMAGE }}:${VERSION} \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.BACKEND_IMAGE }}:latest \
-            | gzip > package/images/babeldoc-backend.tar.gz
+            | gzip > package-compose/images/babeldoc-backend.tar.gz
 
           echo "Saving frontend image..."
           docker save \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.FRONTEND_IMAGE }}:${VERSION} \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.FRONTEND_IMAGE }}:latest \
-            | gzip > package/images/babeldoc-frontend.tar.gz
+            | gzip > package-compose/images/babeldoc-frontend.tar.gz
 
           echo "Saving postgres image..."
-          docker save postgres:16-alpine | gzip > package/images/postgres.tar.gz
+          docker save postgres:16-alpine | gzip > package-compose/images/postgres.tar.gz
 
           echo "Saving all-in-one image (with bundled offline assets)..."
           docker save \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.ALLINONE_IMAGE }}:${VERSION} \
             ${{ env.REGISTRY }}/${OWNER}/${{ env.ALLINONE_IMAGE }}:latest \
-            | gzip > package/images/babeldoc-allinone.tar.gz
+            | gzip > package-allinone/images/babeldoc-allinone.tar.gz
 
-      # ── Assemble offline package ─────────────────────────────────────
-      - name: Assemble offline package
+      # ── Assemble offline packages (split to stay well under GitHub 2GB asset limit) ─
+      - name: Assemble offline packages
         run: |
           VERSION="${{ steps.version.outputs.version }}"
 
-          # Copy docker-compose and scripts
-          cp docker-compose.yml package/
-          cp docker-compose.allinone.yml package/
-          cp scripts/install.sh package/
-          chmod +x package/install.sh
+          # 1. Multi-container compose package
+          cp docker-compose.yml package-compose/
+          cp scripts/install.sh package-compose/
+          chmod +x package-compose/install.sh
+          echo "${VERSION}" > package-compose/VERSION
 
-          # Create version file
-          echo "${VERSION}" > package/VERSION
-
-          # Create README for the package
-          cat > package/README.md << 'PKGEOF'
-          # BabelDOC 离线安装包
+          cat > package-compose/README.md << 'PKGEOF'
+          # BabelDOC 离线安装包（多容器版）
 
           ## 系统要求
 
           - Docker Engine >= 20.10
           - Docker Compose >= 2.0
-          - 至少 8GB 可用磁盘空间
+          - 至少 6GB 可用磁盘空间
 
           ## 安装步骤
 
@@ -243,26 +239,6 @@ jobs:
           chmod +x install.sh
           ./install.sh
           ```
-
-          安装脚本将自动：
-          - 加载所有 Docker 镜像（后端镜像已内置完整离线资源）
-          - 启动所有服务
-
-          ## 手动安装
-
-          如需手动安装，依次执行：
-
-          ```bash
-          # 1. 加载 Docker 镜像
-          for img in images/*.tar.gz; do
-            docker load < "$img"
-          done
-
-          # 2. 启动服务
-          docker compose up -d
-          ```
-
-          ## 访问
 
           启动完成后，访问 http://localhost 即可使用。
 
@@ -277,57 +253,47 @@ jobs:
           - 数据库：PostgreSQL 16 (内部端口 5432)
           - 后端 API：端口 8000（内部）
           - 前端 Web：端口 80
-
           PKGEOF
 
-          # Create the tarball
-          tar czf "babeldoc-offline-${VERSION}.tar.gz" -C package .
+          tar cf "babeldoc-offline-${VERSION}.tar" -C package-compose .
+          ls -lh "babeldoc-offline-${VERSION}.tar"
 
-          echo "Package created: babeldoc-offline-${VERSION}.tar.gz"
-          ls -lh "babeldoc-offline-${VERSION}.tar.gz"
+          # 2. All-in-one single-container package
+          cp docker-compose.allinone.yml package-allinone/
+          cp scripts/install.sh package-allinone/
+          chmod +x package-allinone/install.sh
+          echo "${VERSION}" > package-allinone/VERSION
 
-      # ── Upload artifact ──────────────────────────────────────────────
-      - name: Upload offline package artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: babeldoc-offline-${{ steps.version.outputs.version }}
-          path: babeldoc-offline-${{ steps.version.outputs.version }}.tar.gz
-          retention-days: 30
+          cat > package-allinone/README.md << 'PKGEOF'
+          # BabelDOC 离线安装包（All-in-One 单容器版）
 
-      # ── Create Release (only on tag push) ────────────────────────────
-      - name: Create GitHub Release
-        if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          name: BabelDOC ${{ steps.version.outputs.version }}
-          files: babeldoc-offline-${{ steps.version.outputs.version }}.tar.gz
-          generate_release_notes: true
-          body: |
-            ## BabelDOC 离线安装包
+          ## 系统要求
 
-            此安装包包含完整的 Docker 离线部署所需的全部文件：
+          - Docker Engine >= 20.10
+          - Docker Compose >= 2.0
+          - 至少 6GB 可用磁盘空间
 
-            - **Docker 镜像**：backend、frontend、PostgreSQL 16、all-in-one
-            - **BabelDOC 离线资源**：模型、字体、CMap、tiktoken 缓存
-            - **部署脚本**：一键安装脚本
+          ## 安装步骤
 
-            ### 使用方法
+          1. 将此安装包解压到目标机器
+          2. 运行安装脚本：
 
-            ```bash
-            tar xzf babeldoc-offline-${{ steps.version.outputs.version }}.tar.gz -C babeldoc
-            cd babeldoc
-            chmod +x install.sh
-            ./install.sh
-            ```
+          ```bash
+          chmod +x install.sh
+          ./install.sh
+          ```
 
-            启动后访问 http://localhost
+          启动完成后，访问 http://localhost 即可使用。
 
-            ### 在线部署（需联网）
+          ## 离线说明
 
-            ```bash
-            docker pull ghcr.io/${{ github.repository_owner }}/babeldoc-backend:${{ steps.version.outputs.version }}
-            docker pull ghcr.io/${{ github.repository_owner }}/babeldoc-frontend:${{ steps.version.outputs.version }}
-            ```
+          All-in-One 单容器镜像已内置 PostgreSQL 15、后端、前端及完整
+          BabelDOC 离线资源（模型、字体、CMap、tiktoken 缓存），完全支持
+          断网环境运行。
+          PKGEOF
+
+          tar cf "babeldoc-allinone-offline-${VERSION}.tar" -C package-allinone .
+          ls -lh "babeldoc-allinone-offline-${VERSION}.tar"
 
       # ── Push images to GitHub Container Registry ─────────────────────
       - name: Push backend image to ghcr.io
@@ -353,3 +319,52 @@ jobs:
           OWNER="${{ steps.owner.outputs.value }}"
           docker push ${{ env.REGISTRY }}/${OWNER}/${{ env.ALLINONE_IMAGE }}:${VERSION}
           docker push ${{ env.REGISTRY }}/${OWNER}/${{ env.ALLINONE_IMAGE }}:latest
+
+      # ── Upload artifacts ─────────────────────────────────────────────
+      - name: Upload offline package artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: babeldoc-offline-${{ steps.version.outputs.version }}
+          path: |
+            babeldoc-offline-${{ steps.version.outputs.version }}.tar
+            babeldoc-allinone-offline-${{ steps.version.outputs.version }}.tar
+          retention-days: 30
+
+      # ── Create Release (only on tag push) ────────────────────────────
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: BabelDOC ${{ steps.version.outputs.version }}
+          files: |
+            babeldoc-offline-${{ steps.version.outputs.version }}.tar
+            babeldoc-allinone-offline-${{ steps.version.outputs.version }}.tar
+          generate_release_notes: true
+          body: |
+            ## BabelDOC 离线安装包
+
+            按部署形态拆分为两个独立离线包，按需下载其一即可（均已内置完整 BabelDOC 离线资源：模型、字体、CMap、tiktoken 缓存）：
+
+            - **`babeldoc-offline-${{ steps.version.outputs.version }}.tar`**：多容器版（backend + frontend + PostgreSQL 16）
+            - **`babeldoc-allinone-offline-${{ steps.version.outputs.version }}.tar`**：All-in-One 单容器版（PostgreSQL + Backend + Nginx 合一）
+
+            ### 使用方法
+
+            ```bash
+            mkdir -p babeldoc
+            tar xf babeldoc-allinone-offline-${{ steps.version.outputs.version }}.tar -C babeldoc
+            cd babeldoc
+            chmod +x install.sh
+            ./install.sh
+            ```
+
+            启动后访问 http://localhost
+
+            ### 在线部署（需联网）
+
+            ```bash
+            docker pull ghcr.io/${{ github.repository_owner }}/babeldoc-allinone:${{ steps.version.outputs.version }}
+            # 或多容器版
+            docker pull ghcr.io/${{ github.repository_owner }}/babeldoc-backend:${{ steps.version.outputs.version }}
+            docker pull ghcr.io/${{ github.repository_owner }}/babeldoc-frontend:${{ steps.version.outputs.version }}
+            ```

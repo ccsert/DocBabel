@@ -35,7 +35,11 @@ echo ""
 
 # ── Start services ────────────────────────────────────────────────────
 echo "[STEP 2/2] 启动服务..."
-docker compose up -d
+COMPOSE_FILE="docker-compose.yml"
+if [ ! -f "$COMPOSE_FILE" ] && [ -f "docker-compose.allinone.yml" ]; then
+    COMPOSE_FILE="docker-compose.allinone.yml"
+fi
+docker compose -f "$COMPOSE_FILE" up -d
 echo ""
 
 echo "=========================================="
@@ -45,8 +49,8 @@ echo ""
 echo "  访问地址: http://localhost"
 echo ""
 echo "  常用命令:"
-echo "    查看状态:   docker compose ps"
-echo "    查看日志:   docker compose logs -f"
-echo "    停止服务:   docker compose down"
-echo "    重启服务:   docker compose restart"
+echo "    查看状态:   docker compose -f $COMPOSE_FILE ps"
+echo "    查看日志:   docker compose -f $COMPOSE_FILE logs -f"
+echo "    停止服务:   docker compose -f $COMPOSE_FILE down"
+echo "    重启服务:   docker compose -f $COMPOSE_FILE restart"
 echo ""
