@@ -182,7 +182,6 @@ jobs:
       - name: Pull dependency images
         run: |
           docker pull postgres:16-alpine
-          docker pull redis:7-alpine
 
       # ── Save Docker images to tar ───────────────────────────────────
       - name: Save Docker images
@@ -204,9 +203,6 @@ jobs:
 
           echo "Saving postgres image..."
           docker save postgres:16-alpine | gzip > package/images/postgres.tar.gz
-
-          echo "Saving redis image..."
-          docker save redis:7-alpine | gzip > package/images/redis.tar.gz
 
           echo "Saving all-in-one image (with bundled offline assets)..."
           docker save \
@@ -279,7 +275,6 @@ jobs:
           ## 默认配置
 
           - 数据库：PostgreSQL 16 (内部端口 5432)
-          - 缓存：Redis 7 (内部端口 6379)
           - 后端 API：端口 8000（内部）
           - 前端 Web：端口 80
 
@@ -312,7 +307,7 @@ jobs:
 
             此安装包包含完整的 Docker 离线部署所需的全部文件：
 
-            - **Docker 镜像**：backend、frontend、PostgreSQL 16、Redis 7
+            - **Docker 镜像**：backend、frontend、PostgreSQL 16、all-in-one
             - **BabelDOC 离线资源**：模型、字体、CMap、tiktoken 缓存
             - **部署脚本**：一键安装脚本
 

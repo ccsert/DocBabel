@@ -1,24 +1,26 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.deps import require_admin
 from app.models.models import User, UserRole, TranslationTask, TaskStatus
-from app.schemas.schemas import UserOut, UserUpdate, TaskListOut
+from app.schemas.schemas import UserOut, UserUpdate, TaskListOut, TaskOut
 from app.services.babeldoc_assets import get_latest_offline_assets_package_path
 from app.services.babeldoc_assets import get_offline_assets_export_status
-from app.services.babeldoc_assets import get_offline_assets_status
+from app.services.babeldoc_assets import get_offline_assets_status_async
 from app.services.babeldoc_assets import restore_offline_assets_package
 from app.services.babeldoc_assets import start_offline_assets_export
+from app.services.queue import translation_queue
 
 router = APIRouter(prefix="/admin", tags=["管理员"], dependencies=[Depends(require_admin)])
 
 
-def _build_offline_assets_response(force: bool = False) -> dict:
-    status = get_offline_assets_status(force=force)
+async def _build_offline_assets_response(force: bool = False) -> dict:
+    status = await get_offline_assets_status_async(force=force)
     return {
         "offline_mode": settings.BABELDOC_OFFLINE_MODE,
         "offline_assets_package_configured": bool(settings.BABELDOC_OFFLINE_ASSETS_PACKAGE),
@@ -55,7 +57,13 @@ async def update_user(user_id: int, data: UserUpdate, db: AsyncSession = Depends
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
-    next_role = UserRole(data.role) if data.role is not None else user.role
+    if data.role is not None:
+        try:
+            next_role = UserRole(data.role)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无效的用户角色: {data.role}") from exc
+    else:
+        next_role = user.role
     next_is_active = data.is_active if data.is_active is not None else user.is_active
 
     if user.role == UserRole.admin and user.is_active and (next_role != UserRole.admin or not next_is_active):
@@ -67,7 +75,7 @@ async def update_user(user_id: int, data: UserUpdate, db: AsyncSession = Depends
     if data.is_active is not None:
         user.is_active = data.is_active
     if data.role is not None:
-        user.role = UserRole(data.role)
+        user.role = next_role
     await db.commit()
     await db.refresh(user)
     return user
@@ -91,24 +99,32 @@ async def delete_user(user_id: int, db: AsyncSession = Depends(get_db)):
 @router.get("/tasks", response_model=TaskListOut)
 async def list_all_tasks(
     status: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    query = select(TranslationTask)
+    query = select(TranslationTask).options(selectinload(TranslationTask.user))
     count_query = select(func.count(TranslationTask.id))
 
     if status:
-        query = query.where(TranslationTask.status == TaskStatus(status))
-        count_query = count_query.where(TranslationTask.status == TaskStatus(status))
+        try:
+            task_status = TaskStatus(status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无效的任务状态: {status}") from exc
+        query = query.where(TranslationTask.status == task_status)
+        count_query = count_query.where(TranslationTask.status == task_status)
 
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
     query = query.order_by(TranslationTask.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
-    tasks = list(result.scalars().all())
-    return {"tasks": tasks, "total": total}
+    tasks = []
+    for task in result.scalars().all():
+        item = TaskOut.model_validate(task)
+        item.username = task.user.username if task.user else None
+        tasks.append(item)
+    return TaskListOut(tasks=tasks, total=total)
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -117,10 +133,12 @@ async def cancel_task(task_id: int, db: AsyncSession = Depends(get_db)):
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status in (TaskStatus.completed, TaskStatus.cancelled):
-        raise HTTPException(status_code=400, detail="任务已完成或已取消")
+    if task.status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
+        raise HTTPException(status_code=400, detail="任务已结束，无法取消")
     task.status = TaskStatus.cancelled
+    task.queue_position = None
     await db.commit()
+    translation_queue.cancel(task_id)
     return {"detail": "已取消"}
 
 
@@ -144,12 +162,12 @@ async def dashboard_stats(db: AsyncSession = Depends(get_db)):
 
 @router.get("/offline-assets/status")
 async def offline_assets_status():
-    return _build_offline_assets_response()
+    return await _build_offline_assets_response()
 
 
 @router.post("/offline-assets/check")
 async def check_offline_assets():
-    return _build_offline_assets_response(force=True)
+    return await _build_offline_assets_response(force=True)
 
 
 @router.post("/offline-assets/restore")
@@ -159,7 +177,7 @@ async def restore_configured_offline_assets():
     await restore_offline_assets_package(settings.BABELDOC_OFFLINE_ASSETS_PACKAGE)
     return {
         "detail": "离线资源包恢复完成",
-        **_build_offline_assets_response(force=True),
+        **(await _build_offline_assets_response(force=True)),
     }
 
 
@@ -171,7 +189,7 @@ async def export_offline_assets():
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "detail": "离线资源导出任务已启动",
-        **_build_offline_assets_response(),
+        **(await _build_offline_assets_response()),
     }
 
 

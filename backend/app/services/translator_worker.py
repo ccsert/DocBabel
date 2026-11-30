@@ -6,15 +6,16 @@ import logging
 import os
 import shutil
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import async_session_factory
+from app.core.security import decrypt_secret
 from app.models.models import TranslationTask, TaskStatus, CustomModel, GlossarySet
 from app.services.babeldoc_assets import ensure_offline_assets_ready
 
@@ -39,41 +40,65 @@ _STAGE_NAMES = {
 
 
 class _ProgressState:
-    """Thread-safe container for progress data, flushed to DB by async loop."""
+    """Thread-safe container for progress data, throttled and flushed to DB by async loop."""
 
-    def __init__(self, task_id: int, loop: asyncio.AbstractEventLoop):
+    def __init__(self, task_id: int, loop: asyncio.AbstractEventLoop, min_interval: float = 0.5):
         self.task_id = task_id
         self.loop = loop
+        self.min_interval = min_interval
         self.lock = threading.Lock()
         self._progress: float = 0.0
         self._message: str = ""
         self._dirty = False
+        self._closed = False
+        self._last_flush = 0.0
+
+    def close(self) -> None:
+        with self.lock:
+            self._closed = True
 
     def update(self, progress: float, message: str):
         with self.lock:
+            if self._closed:
+                return
             self._progress = min(progress, 99.9)
             self._message = message
-            if not self._dirty:
+            now = time.monotonic()
+            if not self._dirty and (now - self._last_flush) >= self.min_interval:
                 self._dirty = True
-                self.loop.call_soon_threadsafe(
-                    asyncio.ensure_future, self._flush()
-                )
+                self._last_flush = now
+                try:
+                    self.loop.call_soon_threadsafe(self._schedule_flush)
+                except RuntimeError:
+                    self._dirty = False
+
+    def _schedule_flush(self) -> None:
+        asyncio.create_task(self._flush())
 
     async def _flush(self):
         with self.lock:
+            if self._closed:
+                self._dirty = False
+                return
             progress = self._progress
             message = self._message
             self._dirty = False
-        async with async_session_factory() as db:
-            await db.execute(
-                update(TranslationTask)
-                .where(TranslationTask.id == self.task_id)
-                .values(progress=progress, progress_message=message)
-            )
-            await db.commit()
+        try:
+            async with async_session_factory() as db:
+                await db.execute(
+                    update(TranslationTask)
+                    .where(
+                        TranslationTask.id == self.task_id,
+                        TranslationTask.status == TaskStatus.running,
+                    )
+                    .values(progress=progress, progress_message=message)
+                )
+                await db.commit()
+        except Exception:
+            logger.debug("Failed to flush progress for task %d", self.task_id, exc_info=True)
 
 
-async def run_translation_task(task_id: int):
+async def run_translation_task(task_id: int, cancel_event: threading.Event | None = None):
     """Execute a translation task using BabelDOC core."""
     async with async_session_factory() as db:
         result = await db.execute(
@@ -81,13 +106,14 @@ async def run_translation_task(task_id: int):
         )
         task = result.scalar_one_or_none()
         if not task:
-            logger.error(f"Task {task_id} not found")
+            logger.error("Task %d not found", task_id)
             return
 
-        if task.status == TaskStatus.cancelled:
+        if task.status == TaskStatus.cancelled or (cancel_event and cancel_event.is_set()):
             return
 
         task.status = TaskStatus.running
+        task.queue_position = None
         task.started_at = datetime.now(timezone.utc)
         await db.commit()
 
@@ -111,11 +137,11 @@ async def run_translation_task(task_id: int):
             if gs:
                 glossary_entries = gs.entries
 
+    loop = asyncio.get_running_loop()
+    progress_state = _ProgressState(task_id, loop)
+
     # Run translation in thread pool
     try:
-        loop = asyncio.get_event_loop()
-        progress_state = _ProgressState(task_id, loop)
-
         result_files = await loop.run_in_executor(
             None,
             _do_translation,
@@ -136,7 +162,9 @@ async def run_translation_task(task_id: int):
             glossary_entries,
             task.auto_extract_glossary,
             progress_state,
+            cancel_event,
         )
+        progress_state.close()
 
         async with async_session_factory() as db:
             result = await db.execute(
@@ -146,7 +174,9 @@ async def run_translation_task(task_id: int):
             if task and task.status != TaskStatus.cancelled:
                 completed_at = datetime.now(timezone.utc)
                 task.status = TaskStatus.completed
+                task.queue_position = None
                 task.progress = 100.0
+                task.progress_message = "翻译完成"
                 task.completed_at = completed_at
                 if result_files.get("mono"):
                     task.output_mono_filename = result_files["mono"]
@@ -159,8 +189,9 @@ async def run_translation_task(task_id: int):
                     task.extracted_glossary_data = result_files["extracted_glossary"]
                 await db.commit()
 
-    except Exception as e:
-        logger.exception(f"Translation task {task_id} failed")
+    except asyncio.CancelledError:
+        progress_state.close()
+        logger.info("Translation task %d stopped due to cancellation", task_id)
         async with async_session_factory() as db:
             result = await db.execute(
                 select(TranslationTask).where(TranslationTask.id == task_id)
@@ -168,7 +199,26 @@ async def run_translation_task(task_id: int):
             task = result.scalar_one_or_none()
             if task:
                 completed_at = datetime.now(timezone.utc)
+                task.status = TaskStatus.cancelled
+                task.queue_position = None
+                task.progress_message = "已取消"
+                task.completed_at = completed_at
+                if task.started_at:
+                    task.duration_seconds = max((completed_at - task.started_at).total_seconds(), 0.0)
+                await db.commit()
+
+    except Exception as e:
+        progress_state.close()
+        logger.exception("Translation task %d failed", task_id)
+        async with async_session_factory() as db:
+            result = await db.execute(
+                select(TranslationTask).where(TranslationTask.id == task_id)
+            )
+            task = result.scalar_one_or_none()
+            if task and task.status != TaskStatus.cancelled:
+                completed_at = datetime.now(timezone.utc)
                 task.status = TaskStatus.failed
+                task.queue_position = None
                 task.error_message = str(e)[:2000]
                 task.completed_at = completed_at
                 if task.started_at:
@@ -194,8 +244,12 @@ def _do_translation(
     glossary_entries,
     auto_extract_glossary: bool,
     progress_state: _ProgressState,
+    cancel_event: threading.Event | None = None,
 ):
     """Synchronous translation using BabelDOC core, runs in thread pool."""
+    if cancel_event and cancel_event.is_set():
+        raise asyncio.CancelledError
+
     if settings.BABELDOC_OFFLINE_MODE:
         ensure_offline_assets_ready()
 
@@ -208,9 +262,10 @@ def _do_translation(
     # Build translator
     model_name = model_config.model_name
     base_url = model_config.base_url
-    api_key = model_config.api_key
+    api_key = decrypt_secret(model_config.api_key)
     translator_extra_body = {}
     send_temperature = model_config.send_temperature
+    temperature = model_config.temperature
     reasoning = model_config.reasoning
     disable_thinking = model_config.disable_thinking
     enable_json_mode = model_config.enable_json_mode
@@ -239,6 +294,12 @@ def _do_translation(
         translator_extra_body.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
 
     translator = OpenAITranslator(**translator_kwargs)
+
+    # Apply configured temperature when enabled
+    if send_temperature and temperature is not None:
+        translator.options["temperature"] = temperature
+        if hasattr(translator, "add_cache_impact_parameters"):
+            translator.add_cache_impact_parameters("temperature", temperature)
 
     # Apply extra_body to translator
     if translator_extra_body:
@@ -307,6 +368,7 @@ def _do_translation(
     with ProgressMonitor(
         get_translation_stage(config),
         progress_change_callback=_progress_callback,
+        cancel_event=cancel_event,
     ) as pm:
         result = do_translate(pm, config)
 

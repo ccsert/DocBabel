@@ -6,7 +6,20 @@ RUN npm ci
 COPY frontend/ .
 RUN npm run build
 
-# ── Stage 2: All-in-one runtime ──────────────────────────────────────
+# ── Stage 2: Build Python virtualenv ─────────────────────────────────
+FROM python:3.11-slim-bookworm AS backend-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY backend/pyproject.toml ./
+RUN pip install --no-cache-dir uv && \
+    uv venv /opt/venv && \
+    uv pip install --python /opt/venv/bin/python --no-cache-dir .
+
+# ── Stage 3: All-in-one runtime ──────────────────────────────────────
 FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -14,8 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         postgresql-client-15 \
         nginx \
         supervisor \
-        build-essential \
-        libpq-dev \
+        libpq5 \
         libgl1 \
         libglib2.0-0 \
         libxcb1 \
@@ -28,13 +40,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/nginx/sites-enabled/default
 
-# Install Python backend
-WORKDIR /app
-COPY backend/pyproject.toml ./
-RUN pip install --no-cache-dir uv && \
-    uv pip install --system --no-cache-dir .
+ENV PATH="/opt/venv/bin:$PATH"
 
-# Copy backend source (selective, skip generated/runtime dirs)
+# Copy Python virtualenv and backend source
+WORKDIR /app
+COPY --from=backend-builder /opt/venv /opt/venv
 COPY backend/app ./app
 COPY backend/alembic ./alembic
 COPY backend/alembic.ini .
@@ -52,5 +62,8 @@ RUN chmod +x /entrypoint.sh /usr/local/bin/backend-start.sh
 
 VOLUME ["/data"]
 EXPOSE 80
+
+HEALTHCHECK --interval=15s --timeout=10s --start-period=30s --retries=5 \
+    CMD python -c "import httpx; r = httpx.get('http://127.0.0.1/api/health'); r.raise_for_status()"
 
 ENTRYPOINT ["/entrypoint.sh"]

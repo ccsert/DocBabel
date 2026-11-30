@@ -391,13 +391,23 @@ async def import_entries(
         raise HTTPException(status_code=404, detail="术语表不存在")
 
     content = await file.read()
-    try:
-        text = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = content.decode("gbk")
+    text: str | None = None
+    for encoding in ("utf-8-sig", "gb18030", "gbk"):
+        try:
+            text = content.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise HTTPException(status_code=400, detail="文件编码不支持，请使用 UTF-8 或 GBK 编码的文本文件")
 
-    dialect = csv.Sniffer().sniff(text[:2048], delimiters=",\t;")
-    reader = csv.reader(io.StringIO(text), dialect)
+    sample = text[:2048]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;")
+        reader = csv.reader(io.StringIO(text), dialect)
+    except csv.Error:
+        delimiter = "\t" if "\t" in sample else (";" if ";" in sample and "," not in sample else ",")
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
 
     entries_added = 0
     for i, row in enumerate(reader):

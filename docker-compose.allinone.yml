@@ -25,11 +25,17 @@ services:
       SECRET_KEY: ${SECRET_KEY:-}
       # Translation settings
       MAX_CONCURRENT_TRANSLATIONS: ${MAX_CONCURRENT_TRANSLATIONS:-2}
-      # Offline mode (set to true and mount assets package to use offline)
-      BABELDOC_OFFLINE_MODE: ${BABELDOC_OFFLINE_MODE:-false}
-      BABELDOC_OFFLINE_ASSETS_PACKAGE: ${BABELDOC_OFFLINE_ASSETS_PACKAGE:-}
-      BABELDOC_OFFLINE_ASSET_PROFILE: ${BABELDOC_OFFLINE_ASSET_PROFILE:-full}
-      BABELDOC_PRECHECK_ASSETS_ON_STARTUP: ${BABELDOC_PRECHECK_ASSETS_ON_STARTUP:-false}
+      # Offline mode overrides (leave unset to use image defaults; prebuilt ghcr.io image bundles offline assets)
+      # BABELDOC_OFFLINE_MODE: "false"
+      # BABELDOC_OFFLINE_ASSETS_PACKAGE: ""
+      # BABELDOC_OFFLINE_ASSET_PROFILE: "full"
+      # BABELDOC_PRECHECK_ASSETS_ON_STARTUP: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; r = httpx.get('http://127.0.0.1/api/health'); r.raise_for_status()"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
 volumes:
   babeldoc_data:
