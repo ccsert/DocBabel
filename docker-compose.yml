@@ -4,29 +4,16 @@ services:
     container_name: babeldoc-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: babeldoc
-      POSTGRES_PASSWORD: babeldoc
-      POSTGRES_DB: babeldoc
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:-babeldoc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-babeldoc}
+      POSTGRES_DB: ${POSTGRES_DB:-babeldoc}
+    # Uncomment for local debugging only; avoid exposing PostgreSQL publicly in production.
+    # ports:
+    #   - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U babeldoc"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  redis:
-    image: redis:7-alpine
-    container_name: babeldoc-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-babeldoc} -d ${POSTGRES_DB:-babeldoc}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -39,9 +26,11 @@ services:
     container_name: babeldoc-backend
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+asyncpg://babeldoc:babeldoc@postgres:5432/babeldoc
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-babeldoc}:${POSTGRES_PASSWORD:-babeldoc}@postgres:5432/${POSTGRES_DB:-babeldoc}
+      UPLOAD_DIR: /app/uploads
+      OUTPUT_DIR: /app/outputs
       BABELDOC_OFFLINE_MODE: ${BABELDOC_OFFLINE_MODE:-true}
-      BABELDOC_OFFLINE_ASSETS_PACKAGE: ${BABELDOC_OFFLINE_ASSETS_PACKAGE:-/app/bundled-offline-assets}
+      BABELDOC_OFFLINE_ASSETS_PACKAGE: ${BABELDOC_OFFLINE_ASSETS_PACKAGE:-}
       BABELDOC_OFFLINE_ASSET_PROFILE: ${BABELDOC_OFFLINE_ASSET_PROFILE:-full}
       BABELDOC_PRECHECK_ASSETS_ON_STARTUP: ${BABELDOC_PRECHECK_ASSETS_ON_STARTUP:-true}
       SECRET_KEY: ${SECRET_KEY:-change-me-in-production-use-a-long-random-string}
@@ -50,8 +39,6 @@ services:
       - backend_outputs:/app/outputs
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import httpx; r = httpx.get('http://localhost:8000/api/health'); r.raise_for_status()"]
@@ -70,10 +57,10 @@ services:
     ports:
       - "80:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:
-  redis_data:
   backend_uploads:
   backend_outputs:

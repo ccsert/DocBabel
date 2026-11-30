@@ -19,6 +19,8 @@ from babeldoc.const import get_cache_file_path
 from app.core.config import settings
 
 _OFFLINE_ASSETS_READY = False
+_OFFLINE_ASSETS_STATUS_CACHE: dict | None = None
+_OFFLINE_ASSETS_CACHE_PROFILE: str | None = None
 _OFFLINE_ASSETS_LOCK = threading.Lock()
 _OFFLINE_ASSETS_EXPORT_LOCK = threading.Lock()
 _OFFLINE_ASSETS_EXPORT_TASK: asyncio.Task | None = None
@@ -56,7 +58,7 @@ def _serialize_datetime(value: datetime | None) -> str | None:
 
 
 def get_offline_assets_export_dir() -> Path:
-    return Path(settings.BABELDOC_OFFLINE_EXPORT_DIR).expanduser()
+    return Path(settings.offline_export_dir).expanduser()
 
 
 def get_offline_assets_package_path(output_directory: Path | None = None) -> Path:
@@ -235,14 +237,22 @@ class OfflineAssetsMissingError(RuntimeError):
 
 
 def get_offline_assets_status(force: bool = False) -> dict:
-    """Return structured status for all BabelDOC runtime assets."""
-    global _OFFLINE_ASSETS_READY
+    """Return structured status for all BabelDOC runtime assets (cached unless force=True)."""
+    global _OFFLINE_ASSETS_READY, _OFFLINE_ASSETS_STATUS_CACHE, _OFFLINE_ASSETS_CACHE_PROFILE
 
     with _OFFLINE_ASSETS_LOCK:
+        profile = get_offline_asset_profile()
+        if (
+            not force
+            and _OFFLINE_ASSETS_STATUS_CACHE is not None
+            and _OFFLINE_ASSETS_CACHE_PROFILE == profile
+        ):
+            return deepcopy(_OFFLINE_ASSETS_STATUS_CACHE)
+
         if force:
             _OFFLINE_ASSETS_READY = False
+            _OFFLINE_ASSETS_STATUS_CACHE = None
 
-        profile = get_offline_asset_profile()
         file_list = get_profiled_asset_file_list(profile)
         missing_files: list[str] = []
         present_files = 0
@@ -277,7 +287,7 @@ def get_offline_assets_status(force: bool = False) -> dict:
         ready = not missing_files
         _OFFLINE_ASSETS_READY = ready
 
-        return {
+        status_payload = {
             "profile": profile,
             "profile_description": OFFLINE_ASSET_PROFILE_DESCRIPTIONS[profile],
             "ready": ready,
@@ -287,6 +297,22 @@ def get_offline_assets_status(force: bool = False) -> dict:
             "missing_file_paths": missing_files,
             "by_type": by_type,
         }
+        _OFFLINE_ASSETS_STATUS_CACHE = status_payload
+        _OFFLINE_ASSETS_CACHE_PROFILE = profile
+        return deepcopy(status_payload)
+
+
+async def get_offline_assets_status_async(force: bool = False) -> dict:
+    """Async helper that avoids blocking the event loop when hashing asset files."""
+    if not force:
+        with _OFFLINE_ASSETS_LOCK:
+            profile = get_offline_asset_profile()
+            if (
+                _OFFLINE_ASSETS_STATUS_CACHE is not None
+                and _OFFLINE_ASSETS_CACHE_PROFILE == profile
+            ):
+                return deepcopy(_OFFLINE_ASSETS_STATUS_CACHE)
+    return await asyncio.to_thread(get_offline_assets_status, force)
 
 
 def ensure_offline_assets_ready(force: bool = False) -> None:
@@ -311,4 +337,4 @@ async def restore_offline_assets_package(package_path: str) -> None:
     if not package.exists():
         raise RuntimeError(f"Configured offline assets package not found: {package}")
     await restore_offline_assets_package_async(package)
-    ensure_offline_assets_ready(force=True)
+    await asyncio.to_thread(ensure_offline_assets_ready, True)

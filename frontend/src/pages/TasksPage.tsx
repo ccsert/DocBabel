@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { tasksApi, type BatchFileType } from '../api';
+import { downloadTaskFile, formatDuration, getBlobErrorDetail, previewTaskFile } from '../utils/files';
 import {
   Clock,
   Loader2,
@@ -46,6 +47,8 @@ interface Task {
   extracted_glossary_data: Array<{ source: string; target: string }> | null;
 }
 
+const TASKS_PAGE_SIZE = 50;
+
 const statusConfig: Record<string, { icon: React.ElementType; label: string; color: string }> = {
   pending: { icon: Clock, label: '等待中', color: 'text-yellow-600 bg-yellow-50' },
   queued: { icon: Clock, label: '排队中', color: 'text-yellow-600 bg-yellow-50' },
@@ -62,35 +65,9 @@ function toDateInputValue(date: Date) {
   return `${year}-${month}-${day}`;
 }
 
-function formatDuration(seconds: number | null) {
-  if (!seconds || seconds <= 0) return '秒完成/未记录';
-  if (seconds < 60) return `${Math.round(seconds)} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  const remain = Math.round(seconds % 60);
-  if (minutes < 60) return `${minutes} 分 ${remain} 秒`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours} 小时 ${minutes % 60} 分`;
-}
-
 function getErrorDetail(err: unknown, fallback: string) {
   const apiError = err as ApiErrorLike;
   return apiError.response?.data?.detail || fallback;
-}
-
-async function getBlobErrorDetail(err: unknown, fallback: string) {
-  const apiError = err as { response?: { data?: Blob } };
-  const blob = apiError.response?.data;
-  if (!(blob instanceof Blob)) return fallback;
-
-  try {
-    const payload = JSON.parse(await blob.text()) as { detail?: string | { message?: string } };
-    if (typeof payload.detail === 'string') return payload.detail;
-    if (payload.detail?.message) return payload.detail.message;
-  } catch {
-    return fallback;
-  }
-
-  return fallback;
 }
 
 export default function TasksPage() {
@@ -128,7 +105,7 @@ export default function TasksPage() {
   const fetchTasks = useCallback(async () => {
     const params: Record<string, string | number> = {
       page,
-      page_size: 100,
+      page_size: TASKS_PAGE_SIZE,
       start_date: startDate,
       end_date: endDate,
     };
@@ -139,14 +116,22 @@ export default function TasksPage() {
     setTotal(res.data.total);
   }, [page, filterStatus, query, startDate, endDate]);
 
-  const hasActiveRef = useRef(false);
-  hasActiveRef.current = tasks.some((t) => ['running', 'queued', 'pending'].includes(t.status));
+  const hasActiveTasks = useMemo(
+    () => tasks.some((t) => ['running', 'queued', 'pending'].includes(t.status)),
+    [tasks],
+  );
 
   useEffect(() => {
-    fetchTasks();
-    const interval = setInterval(fetchTasks, hasActiveRef.current ? 3000 : 10000);
-    return () => clearInterval(interval);
+    void fetchTasks();
   }, [fetchTasks]);
+
+  useEffect(() => {
+    const intervalMs = hasActiveTasks ? 3000 : 10000;
+    const interval = window.setInterval(() => {
+      void fetchTasks();
+    }, intervalMs);
+    return () => window.clearInterval(interval);
+  }, [fetchTasks, hasActiveTasks]);
 
   const groupedTasks = useMemo(() => {
     const groups = new Map<string, Task[]>();
@@ -211,33 +196,16 @@ export default function TasksPage() {
   };
 
   const handleDownload = async (id: number, type: 'mono' | 'dual', filename: string) => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(id, type);
     try {
-      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw new Error('下载失败');
-      const blob = await r.blob();
-      const u = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = u;
-      const stem = filename.replace(/\.[^.]+$/, '');
-      a.download = `${stem}_${type === 'mono' ? '译文' : '双语'}.pdf`;
-      a.click();
-      URL.revokeObjectURL(u);
+      await downloadTaskFile(id, type, filename);
     } catch {
       alert('文件下载失败，请重试');
     }
   };
 
   const handlePreview = async (id: number, type: 'mono' | 'dual') => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(id, type);
     try {
-      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw new Error('预览失败');
-      const blob = new Blob([await r.blob()], { type: 'application/pdf' });
-      const u = URL.createObjectURL(blob);
-      window.open(u, '_blank');
+      await previewTaskFile(id, type);
     } catch {
       alert('文件预览失败，请重试');
     }
@@ -301,16 +269,24 @@ export default function TasksPage() {
           <input
             value={searchValue}
             onChange={(e) => setSearchValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                setQuery(searchValue.trim());
+                setPage(1);
+              }
+            }}
             title="任务名称搜索"
             placeholder="按文档名称搜索"
             className="w-full rounded-lg border border-gray-300 py-2 pl-9 pr-3 text-sm"
           />
         </label>
-        <input type="date" title="开始日期" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
-        <input type="date" title="结束日期" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
-        <select title="任务状态筛选" value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+        <input type="date" title="开始日期" value={startDate} onChange={(e) => { setStartDate(e.target.value); setPage(1); }} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
+        <input type="date" title="结束日期" value={endDate} onChange={(e) => { setEndDate(e.target.value); setPage(1); }} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
+        <select title="任务状态筛选" value={filterStatus} onChange={(e) => { setFilterStatus(e.target.value); setPage(1); }} className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
           <option value="">全部状态</option>
           <option value="pending">等待中</option>
+          <option value="queued">排队中</option>
           <option value="running">翻译中</option>
           <option value="completed">已完成</option>
           <option value="failed">失败</option>
@@ -456,6 +432,30 @@ export default function TasksPage() {
               })}
             </section>
           ))}
+        </div>
+      )}
+
+      {total > TASKS_PAGE_SIZE && (
+        <div className="flex items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            disabled={page === 1}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+          >
+            上一页
+          </button>
+          <span className="text-sm text-gray-500">
+            第 {page} / {Math.ceil(total / TASKS_PAGE_SIZE)} 页（共 {total} 条）
+          </span>
+          <button
+            type="button"
+            onClick={() => setPage((p) => p + 1)}
+            disabled={page * TASKS_PAGE_SIZE >= total}
+            className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+          >
+            下一页
+          </button>
         </div>
       )}
 

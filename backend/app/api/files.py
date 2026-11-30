@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +15,10 @@ router = APIRouter(prefix="/files", tags=["文件库"])
 def _normalize_date_param(value: str | None, end_of_day: bool = False) -> datetime | None:
     if not value:
         return None
-    parsed = datetime.fromisoformat(value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的日期格式: {value}") from exc
     if parsed.tzinfo is None:
         if len(value) == 10:
             if end_of_day:

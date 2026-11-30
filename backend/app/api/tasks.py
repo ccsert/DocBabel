@@ -1,4 +1,6 @@
+import asyncio
 import os
+import shutil
 import uuid
 import json
 import hashlib
@@ -9,7 +11,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import aiofiles
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from sqlalchemy import select, func, or_
@@ -21,12 +23,13 @@ from app.core.deps import get_current_user
 from pydantic import BaseModel
 from sqlalchemy.orm import selectinload
 from app.models.models import User, TranslationTask, TaskStatus, GlossarySet, GlossaryEntry, CustomModel, UserRole
-from app.schemas.schemas import BatchDownloadRequest, BatchTaskCreateOut, TaskCreate, TaskOut, TaskListOut, GlossarySetOut
+from app.schemas.schemas import BatchDownloadRequest, BatchTaskCreateOut, TaskOut, TaskListOut, GlossarySetOut
 from app.services.queue import translation_queue
 
 router = APIRouter(prefix="/tasks", tags=["翻译任务"])
 
 MAX_BATCH_UPLOAD_FILES = 20
+_UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 
 def _compute_file_hash(content: bytes) -> str:
@@ -47,6 +50,13 @@ def _stringify_error_detail(detail: object, default: str = "处理失败") -> st
             return message
         return json.dumps(detail, ensure_ascii=False)
     return default
+
+
+def _validate_output_options(no_dual: bool, no_mono: bool) -> None:
+    resolved_no_dual = bool(getattr(no_dual, "default", no_dual))
+    resolved_no_mono = bool(getattr(no_mono, "default", no_mono))
+    if resolved_no_dual and resolved_no_mono:
+        raise HTTPException(status_code=400, detail="不能同时关闭纯译文 PDF 和双语 PDF 生成")
 
 
 async def _build_effective_model_hash_payload(
@@ -126,18 +136,18 @@ async def _parse_extra_body(extra_body: str | None) -> dict | None:
     if not extra_body:
         return None
     try:
-        return json.loads(extra_body)
+        parsed = json.loads(extra_body)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="extra_body 必须为有效的 JSON") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="extra_body 必须为 JSON 对象")
+    return parsed
 
 
-async def _validate_pdf_upload(filename: str, content: bytes):
-    if not filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
-
+def _check_pdf_not_babeldoc_path(filepath: str) -> None:
     try:
         import fitz
-        with fitz.open(stream=content, filetype="pdf") as doc:
+        with fitz.open(filepath) as doc:
             meta = doc.metadata
             if meta:
                 producer = meta.get("producer", "") or ""
@@ -150,6 +160,34 @@ async def _validate_pdf_upload(filename: str, content: bytes):
         raise
     except Exception:
         pass
+
+
+async def _stream_upload_to_staging(file: UploadFile, max_bytes: int) -> tuple[str, str, int]:
+    """Stream uploaded file to a staging file inside UPLOAD_DIR while hashing and enforcing size limit."""
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    staged_path = os.path.join(settings.UPLOAD_DIR, f".staging_{uuid.uuid4().hex}.pdf")
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        async with aiofiles.open(staged_path, "wb") as handle:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文件大小超过限制（单文件最大 {settings.MAX_UPLOAD_FILE_SIZE_MB} MB）",
+                    )
+                hasher.update(chunk)
+                await handle.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="上传的文件为空")
+        return staged_path, hasher.hexdigest(), total_bytes
+    except Exception:
+        _cleanup_temp_file(staged_path)
+        raise
 
 
 async def _find_duplicate_task(
@@ -209,12 +247,12 @@ async def _prepare_task_creation(
     custom_system_prompt: str | None,
     auto_extract_glossary: bool,
 ) -> dict[str, object]:
+    _validate_output_options(no_dual, no_mono)
     filename = file.filename or ""
-    content = await file.read()
-    await _validate_pdf_upload(filename, content)
-    extra_body_dict = await _parse_extra_body(extra_body)
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
 
-    file_hash = _compute_file_hash(content)
+    extra_body_dict = await _parse_extra_body(extra_body)
     model_hash_payload, normalized_model_id = await _build_effective_model_hash_payload(
         db,
         current_user,
@@ -231,18 +269,29 @@ async def _prepare_task_creation(
         ocr_workaround,
         skip_translation,
     )
-    model_config_hash = _compute_model_config_hash(model_hash_payload)
-    duplicate_task = await _find_duplicate_task(
-        db,
-        file_hash=file_hash,
-        model_config_hash=model_config_hash,
-        lang_in=lang_in,
-        lang_out=lang_out,
+
+    staged_path, file_hash, file_size = await _stream_upload_to_staging(
+        file,
+        settings.max_upload_file_size_bytes,
     )
+    try:
+        await asyncio.to_thread(_check_pdf_not_babeldoc_path, staged_path)
+        model_config_hash = _compute_model_config_hash(model_hash_payload)
+        duplicate_task = await _find_duplicate_task(
+            db,
+            file_hash=file_hash,
+            model_config_hash=model_config_hash,
+            lang_in=lang_in,
+            lang_out=lang_out,
+        )
+    except Exception:
+        _cleanup_temp_file(staged_path)
+        raise
 
     return {
         "filename": filename,
-        "content": content,
+        "staged_path": staged_path,
+        "file_size": file_size,
         "extra_body_dict": extra_body_dict,
         "file_hash": file_hash,
         "model_config_hash": model_config_hash,
@@ -256,7 +305,8 @@ async def _create_pending_task(
     *,
     current_user: User,
     filename: str,
-    content: bytes,
+    content: bytes | None = None,
+    staged_path: str | None = None,
     file_hash: str,
     model_config_hash: str,
     normalized_model_id: int | None,
@@ -280,8 +330,13 @@ async def _create_pending_task(
     ext = Path(filename).suffix
     stored_name = f"{uuid.uuid4().hex}{ext}"
     stored_path = os.path.join(settings.UPLOAD_DIR, stored_name)
-    async with aiofiles.open(stored_path, "wb") as handle:
-        await handle.write(content)
+    if staged_path and os.path.isfile(staged_path):
+        shutil.move(staged_path, stored_path)
+    elif content is not None:
+        async with aiofiles.open(stored_path, "wb") as handle:
+            await handle.write(content)
+    else:
+        raise HTTPException(status_code=400, detail="上传文件不可用")
 
     task = TranslationTask(
         user_id=current_user.id,
@@ -384,14 +439,31 @@ def _build_unique_archive_name(used_names: set[str], filename: str) -> str:
 
 
 def _cleanup_temp_file(path: str):
-    if os.path.exists(path):
+    if path and os.path.exists(path):
         os.remove(path)
+
+
+def _build_batch_zip(ready_items: list[tuple[TranslationTask, str, str]]) -> str:
+    tmp = tempfile.NamedTemporaryFile(prefix="babeldoc_batch_", suffix=".zip", delete=False)
+    tmp.close()
+    used_names: set[str] = set()
+    try:
+        with zipfile.ZipFile(tmp.name, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for _, filepath, archive_name in ready_items:
+                archive.write(filepath, arcname=_build_unique_archive_name(used_names, archive_name))
+        return tmp.name
+    except Exception:
+        _cleanup_temp_file(tmp.name)
+        raise
 
 
 def _normalize_date_param(value: str | None, end_of_day: bool = False) -> datetime | None:
     if not value:
         return None
-    parsed = datetime.fromisoformat(value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的日期格式: {value}") from exc
     if parsed.tzinfo is None:
         if len(value) == 10:
             if end_of_day:
@@ -465,37 +537,65 @@ async def create_task(
         auto_extract_glossary=auto_extract_glossary,
     )
     filename = cast(str, prepared["filename"])
-    content = cast(bytes, prepared["content"])
+    content = cast(bytes | None, prepared.get("content"))
+    staged_path = cast(str | None, prepared.get("staged_path"))
     extra_body_dict = cast(dict | None, prepared["extra_body_dict"])
     file_hash = cast(str, prepared["file_hash"])
     model_config_hash = cast(str, prepared["model_config_hash"])
     normalized_model_id = cast(int | None, prepared["normalized_model_id"])
     duplicate_task = cast(TranslationTask | None, prepared["duplicate_task"])
 
-    if duplicate_task and not reuse_existing and not force_regenerate:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "duplicate_translation_exists",
-                "message": "检测到该 PDF 在相同模型配置下已有译文，可直接复用下载。",
-                "existing_task_id": duplicate_task.id,
-                "has_mono": bool(duplicate_task.output_mono_filename),
-                "has_dual": bool(duplicate_task.output_dual_filename),
-            },
-        )
+    try:
+        if duplicate_task and not reuse_existing and not force_regenerate:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "duplicate_translation_exists",
+                    "message": "检测到该 PDF 在相同模型配置下已有译文，可直接复用下载。",
+                    "existing_task_id": duplicate_task.id,
+                    "has_mono": bool(duplicate_task.output_mono_filename),
+                    "has_dual": bool(duplicate_task.output_dual_filename),
+                },
+            )
 
-    if duplicate_task and force_regenerate:
-        raise HTTPException(
-            status_code=400,
-            detail="该 PDF 在当前翻译配置下已有译文。若要重新生成，请修改任一翻译配置后重试，例如术语表、页码、提示词、extra_body、输出选项或模型参数。",
-        )
+        if duplicate_task and force_regenerate:
+            raise HTTPException(
+                status_code=400,
+                detail="该 PDF 在当前翻译配置下已有译文。若要重新生成，请修改任一翻译配置后重试，例如术语表、页码、提示词、extra_body、输出选项或模型参数。",
+            )
 
-    if duplicate_task and reuse_existing:
-        return await _create_reused_task(
+        if duplicate_task and reuse_existing:
+            if staged_path:
+                _cleanup_temp_file(staged_path)
+            return await _create_reused_task(
+                db,
+                current_user=current_user,
+                duplicate_task=duplicate_task,
+                filename=filename,
+                file_hash=file_hash,
+                model_config_hash=model_config_hash,
+                normalized_model_id=normalized_model_id,
+                lang_in=lang_in,
+                lang_out=lang_out,
+                glossary_id=glossary_id,
+                pages=pages,
+                extra_body_dict=extra_body_dict,
+                no_dual=no_dual,
+                no_mono=no_mono,
+                use_alternating_pages_dual=use_alternating_pages_dual,
+                enhance_compatibility=enhance_compatibility,
+                ocr_workaround=ocr_workaround,
+                skip_translation=skip_translation,
+                custom_system_prompt=custom_system_prompt,
+                auto_extract_glossary=auto_extract_glossary,
+            )
+
+        return await _create_pending_task(
             db,
             current_user=current_user,
-            duplicate_task=duplicate_task,
             filename=filename,
+            content=content,
+            staged_path=staged_path,
             file_hash=file_hash,
             model_config_hash=model_config_hash,
             normalized_model_id=normalized_model_id,
@@ -513,28 +613,10 @@ async def create_task(
             custom_system_prompt=custom_system_prompt,
             auto_extract_glossary=auto_extract_glossary,
         )
-    return await _create_pending_task(
-        db,
-        current_user=current_user,
-        filename=filename,
-        content=content,
-        file_hash=file_hash,
-        model_config_hash=model_config_hash,
-        normalized_model_id=normalized_model_id,
-        lang_in=lang_in,
-        lang_out=lang_out,
-        glossary_id=glossary_id,
-        pages=pages,
-        extra_body_dict=extra_body_dict,
-        no_dual=no_dual,
-        no_mono=no_mono,
-        use_alternating_pages_dual=use_alternating_pages_dual,
-        enhance_compatibility=enhance_compatibility,
-        ocr_workaround=ocr_workaround,
-        skip_translation=skip_translation,
-        custom_system_prompt=custom_system_prompt,
-        auto_extract_glossary=auto_extract_glossary,
-    )
+    except Exception:
+        if staged_path:
+            _cleanup_temp_file(staged_path)
+        raise
 
 
 @router.post("/batch", response_model=BatchTaskCreateOut, status_code=201)
@@ -557,6 +639,7 @@ async def create_tasks_batch(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    _validate_output_options(no_dual, no_mono)
     if not files:
         raise HTTPException(status_code=400, detail="请至少选择一个 PDF 文件")
     if len(files) > MAX_BATCH_UPLOAD_FILES:
@@ -565,9 +648,11 @@ async def create_tasks_batch(
     created_tasks: list[TranslationTask] = []
     skipped_items: list[dict[str, object]] = []
     failed_items: list[dict[str, str]] = []
+    batch_total_bytes = 0
 
     for upload in files:
         filename = upload.filename or "未命名文件"
+        staged_path: str | None = None
         try:
             prepared = await _prepare_task_creation(
                 db,
@@ -588,8 +673,21 @@ async def create_tasks_batch(
                 custom_system_prompt=custom_system_prompt,
                 auto_extract_glossary=auto_extract_glossary,
             )
+            staged_path = cast(str | None, prepared.get("staged_path"))
+            file_size = cast(int, prepared.get("file_size", 0))
+            if file_size:
+                batch_total_bytes += file_size
+                if batch_total_bytes > settings.max_batch_upload_size_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"批量上传总大小超过限制（最大 {settings.MAX_BATCH_UPLOAD_SIZE_MB} MB）",
+                    )
+
             duplicate_task = cast(TranslationTask | None, prepared["duplicate_task"])
             if duplicate_task:
+                if staged_path:
+                    _cleanup_temp_file(staged_path)
+                    staged_path = None
                 skipped_items.append({
                     "filename": cast(str, prepared["filename"]),
                     "existing_task_id": duplicate_task.id,
@@ -603,7 +701,8 @@ async def create_tasks_batch(
                 db,
                 current_user=current_user,
                 filename=cast(str, prepared["filename"]),
-                content=cast(bytes, prepared["content"]),
+                content=cast(bytes | None, prepared.get("content")),
+                staged_path=staged_path,
                 file_hash=cast(str, prepared["file_hash"]),
                 model_config_hash=cast(str, prepared["model_config_hash"]),
                 normalized_model_id=cast(int | None, prepared["normalized_model_id"]),
@@ -621,8 +720,11 @@ async def create_tasks_batch(
                 custom_system_prompt=custom_system_prompt,
                 auto_extract_glossary=auto_extract_glossary,
             )
+            staged_path = None
             created_tasks.append(task)
         except HTTPException as exc:
+            if staged_path:
+                _cleanup_temp_file(staged_path)
             failed_items.append({
                 "filename": filename,
                 "reason": _stringify_error_detail(exc.detail),
@@ -645,8 +747,8 @@ async def list_my_tasks(
     q: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -659,8 +761,12 @@ async def list_my_tasks(
         start_dt = datetime.now(timezone.utc) - timedelta(days=3)
 
     if status:
-        query = query.where(TranslationTask.status == TaskStatus(status))
-        count_query = count_query.where(TranslationTask.status == TaskStatus(status))
+        try:
+            task_status = TaskStatus(status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"无效的任务状态: {status}") from exc
+        query = query.where(TranslationTask.status == task_status)
+        count_query = count_query.where(TranslationTask.status == task_status)
 
     if q:
         pattern = f"%{q.strip()}%"
@@ -715,10 +821,12 @@ async def cancel_task(
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    if task.status in (TaskStatus.completed, TaskStatus.cancelled):
-        raise HTTPException(status_code=400, detail="任务已完成或已取消")
+    if task.status in (TaskStatus.completed, TaskStatus.failed, TaskStatus.cancelled):
+        raise HTTPException(status_code=400, detail="任务已结束，无法取消")
     task.status = TaskStatus.cancelled
+    task.queue_position = None
     await db.commit()
+    translation_queue.cancel(task_id)
     return {"detail": "已取消"}
 
 
@@ -887,17 +995,11 @@ async def download_batch_results(
     if not ready_items:
         raise HTTPException(status_code=400, detail="没有可下载的任务")
 
-    tmp = tempfile.NamedTemporaryFile(prefix="babeldoc_batch_", suffix=".zip", delete=False)
-    tmp.close()
-    used_names: set[str] = set()
-    with zipfile.ZipFile(tmp.name, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for _, filepath, archive_name in ready_items:
-            archive.write(filepath, arcname=_build_unique_archive_name(used_names, archive_name))
-
+    zip_path = await asyncio.to_thread(_build_batch_zip, ready_items)
     download_name = f"batch_download_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.zip"
     return FileResponse(
-        tmp.name,
+        zip_path,
         filename=download_name,
         media_type="application/zip",
-        background=BackgroundTask(_cleanup_temp_file, tmp.name),
+        background=BackgroundTask(_cleanup_temp_file, zip_path),
     )

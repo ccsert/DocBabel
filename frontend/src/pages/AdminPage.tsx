@@ -37,6 +37,7 @@ interface User {
 interface Task {
   id: number;
   user_id: number;
+  username?: string | null;
   status: string;
   original_filename: string;
   lang_in: string;
@@ -44,6 +45,15 @@ interface Task {
   progress: number;
   created_at: string;
 }
+
+const TASK_STATUS_LABELS: Record<string, string> = {
+  pending: '等待中',
+  queued: '排队中',
+  running: '翻译中',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
 
 interface OfflineAssetTypeStatus {
   total: number;
@@ -661,16 +671,17 @@ export default function AdminPage() {
                   <tr key={t.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3 text-gray-500">#{t.id}</td>
                     <td className="max-w-48 truncate px-4 py-3 font-medium text-gray-900">{t.original_filename}</td>
-                    <td className="px-4 py-3 text-gray-500">{t.user_id}</td>
+                    <td className="px-4 py-3 text-gray-500">{t.username || `#${t.user_id}`}</td>
                     <td className="px-4 py-3 text-gray-500">{t.lang_in}→{t.lang_out}</td>
                     <td className="px-4 py-3">
                       <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                         t.status === 'completed' ? 'bg-green-50 text-green-600' :
                         t.status === 'running' ? 'bg-blue-50 text-blue-600' :
                         t.status === 'failed' ? 'bg-red-50 text-red-600' :
+                        t.status === 'queued' || t.status === 'pending' ? 'bg-yellow-50 text-yellow-700' :
                         'bg-gray-100 text-gray-600'
                       }`}>
-                        {t.status}
+                        {TASK_STATUS_LABELS[t.status] || t.status}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-gray-500">{t.progress.toFixed(0)}%</td>

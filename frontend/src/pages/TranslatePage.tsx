@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { glossariesApi, modelsApi, tasksApi, type BatchCreateResponse } from '../api';
+import { downloadTaskFile, previewTaskFile } from '../utils/files';
 import { Download, Eye, FileUp, Settings2, Upload, ChevronDown, ChevronUp, X } from 'lucide-react';
 
 interface SelectOption {
@@ -42,6 +43,7 @@ export default function TranslatePage() {
   const [extraBody, setExtraBody] = useState('');
   const [noDual, setNoDual] = useState(false);
   const [noMono, setNoMono] = useState(false);
+  const [alternatingDual, setAlternatingDual] = useState(false);
   const [enhanceCompat, setEnhanceCompat] = useState(false);
   const [ocrWorkaround, setOcrWorkaround] = useState(false);
   const [autoExtract, setAutoExtract] = useState(false);
@@ -114,28 +116,11 @@ export default function TranslatePage() {
   };
 
   const triggerDownload = async (taskId: number, type: 'mono' | 'dual') => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(taskId, type);
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!resp.ok) throw new Error('下载失败');
-    const blob = await resp.blob();
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objUrl;
-    const stem = primaryFile?.name.replace(/\.[^.]+$/, '') || 'document';
-    a.download = `${stem}_${type === 'mono' ? '译文' : '双语'}.pdf`;
-    a.click();
-    URL.revokeObjectURL(objUrl);
+    await downloadTaskFile(taskId, type, primaryFile?.name || 'document.pdf');
   };
 
   const triggerPreview = async (taskId: number, type: 'mono' | 'dual') => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(taskId, type);
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!resp.ok) throw new Error('预览失败');
-    const blob = new Blob([await resp.blob()], { type: 'application/pdf' });
-    const objUrl = URL.createObjectURL(blob);
-    window.open(objUrl, '_blank');
+    await previewTaskFile(taskId, type);
   };
 
   const appendSharedFields = (formData: FormData, opts?: { reuseExisting?: boolean; forceRegenerate?: boolean }) => {
@@ -147,6 +132,7 @@ export default function TranslatePage() {
     if (extraBody.trim()) formData.append('extra_body', extraBody.trim());
     formData.append('no_dual', String(noDual));
     formData.append('no_mono', String(noMono));
+    formData.append('use_alternating_pages_dual', String(alternatingDual));
     formData.append('enhance_compatibility', String(enhanceCompat));
     formData.append('ocr_workaround', String(ocrWorkaround));
     formData.append('auto_extract_glossary', String(autoExtract));
@@ -485,6 +471,10 @@ export default function TranslatePage() {
                   不生成纯译文 PDF
                 </label>
                 <label className="flex items-center gap-2 text-sm text-gray-700">
+                  <input type="checkbox" checked={alternatingDual} disabled={noDual} onChange={(e) => setAlternatingDual(e.target.checked)} className="rounded border-gray-300 disabled:opacity-50" />
+                  双语采用交替页排版
+                </label>
+                <label className="flex items-center gap-2 text-sm text-gray-700">
                   <input type="checkbox" checked={enhanceCompat} onChange={(e) => setEnhanceCompat(e.target.checked)} className="rounded border-gray-300" />
                   增强兼容性
                 </label>
@@ -500,6 +490,9 @@ export default function TranslatePage() {
                   </span>
                 </label>
               </div>
+              {noDual && noMono && (
+                <p className="text-xs text-red-600">不能同时勾选“不生成双语 PDF”和“不生成纯译文 PDF”。</p>
+              )}
             </div>
           )}
         </div>
@@ -510,7 +503,7 @@ export default function TranslatePage() {
 
         <button
           type="submit"
-          disabled={files.length === 0 || !modelId || loading}
+          disabled={files.length === 0 || !modelId || loading || (noDual && noMono)}
           className="w-full rounded-lg bg-blue-600 px-4 py-3 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
         >
           {loading ? '提交中...' : isBatch ? `开始批量翻译 (${files.length} 个文件)` : '开始翻译'}

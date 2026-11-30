@@ -10,12 +10,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.deps import get_current_user, require_admin
+from app.core.security import decrypt_secret, encrypt_secret
 from app.models.models import User, CustomModel, UserRole
 from app.schemas.schemas import CustomModelCreate, CustomModelUpdate, CustomModelOut
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/models", tags=["自定义模型"])
+
+
+async def _get_admin_model(db: AsyncSession, model_id: int) -> CustomModel | None:
+    result = await db.execute(
+        select(CustomModel)
+        .join(User, User.id == CustomModel.user_id)
+        .where(CustomModel.id == model_id, User.role == UserRole.admin)
+    )
+    return result.scalar_one_or_none()
 
 
 @router.get("", response_model=list[CustomModelOut])
@@ -43,7 +53,7 @@ async def create_model(
         name=data.name,
         model_name=data.model_name,
         base_url=data.base_url,
-        api_key=data.api_key,
+        api_key=encrypt_secret(data.api_key),
         extra_body=data.extra_body,
         send_temperature=data.send_temperature,
         temperature=data.temperature,
@@ -63,12 +73,7 @@ async def get_model(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(CustomModel)
-        .join(User, User.id == CustomModel.user_id)
-        .where(CustomModel.id == model_id, User.role == UserRole.admin)
-    )
-    model = result.scalar_one_or_none()
+    model = await _get_admin_model(db, model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型配置不存在")
     return model
@@ -81,13 +86,12 @@ async def update_model(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(CustomModel).where(CustomModel.id == model_id, CustomModel.user_id == current_user.id)
-    )
-    model = result.scalar_one_or_none()
+    model = await _get_admin_model(db, model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型配置不存在")
     for field, value in data.model_dump(exclude_unset=True).items():
+        if field == "api_key" and value is not None:
+            value = encrypt_secret(value)
         setattr(model, field, value)
     await db.commit()
     await db.refresh(model)
@@ -100,10 +104,7 @@ async def delete_model(
     current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(CustomModel).where(CustomModel.id == model_id, CustomModel.user_id == current_user.id)
-    )
-    model = result.scalar_one_or_none()
+    model = await _get_admin_model(db, model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型配置不存在")
     await db.delete(model)
@@ -117,6 +118,7 @@ class ModelTestRequest(BaseModel):
     api_key: str
     extra_body: dict | None = None
     send_temperature: bool = True
+    temperature: float | None = 0.0
     reasoning: str | None = None
     disable_thinking: bool = False
 
@@ -144,7 +146,7 @@ async def test_model(
 
         options = {}
         if data.send_temperature:
-            options["temperature"] = 0
+            options["temperature"] = data.temperature if data.temperature is not None else 0
 
         response = client.chat.completions.create(
             model=data.model_name,
@@ -156,7 +158,7 @@ async def test_model(
             extra_body=extra_body if extra_body else None,
         )
 
-        result_text = response.choices[0].message.content.strip()
+        result_text = (response.choices[0].message.content or "").strip()
         usage = None
         if response.usage:
             usage = {
@@ -167,8 +169,7 @@ async def test_model(
         return result_text, usage, response.model
 
     try:
-        loop = asyncio.get_event_loop()
-        result_text, usage, model_id = await loop.run_in_executor(None, _do_test)
+        result_text, usage, model_id = await asyncio.to_thread(_do_test)
         return {
             "success": True,
             "result": result_text,
@@ -176,7 +177,7 @@ async def test_model(
             "usage": usage,
         }
     except Exception as e:
-        logger.warning(f"Model test failed: {e}")
+        logger.warning("Model test failed: %s", e)
         return {
             "success": False,
             "error": str(e),
@@ -190,19 +191,17 @@ async def test_existing_model(
     db: AsyncSession = Depends(get_db),
 ):
     """测试已保存的模型配置。"""
-    result = await db.execute(
-        select(CustomModel).where(CustomModel.id == model_id, CustomModel.user_id == current_user.id)
-    )
-    model = result.scalar_one_or_none()
+    model = await _get_admin_model(db, model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型配置不存在")
 
     req = ModelTestRequest(
         model_name=model.model_name,
         base_url=model.base_url,
-        api_key=model.api_key,
+        api_key=decrypt_secret(model.api_key),
         extra_body=model.extra_body,
         send_temperature=model.send_temperature,
+        temperature=model.temperature,
         reasoning=model.reasoning,
         disable_thinking=model.disable_thinking,
     )

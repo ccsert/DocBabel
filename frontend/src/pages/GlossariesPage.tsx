@@ -328,7 +328,7 @@ export default function GlossariesPage() {
                       pagedEntries.map((entry) => (
                         <tr key={entry.id} className="hover:bg-gray-50">
                           <td className="px-4 py-2.5 text-gray-900">
-                            {editingCell?.entryId === entry.id && editingCell.field === 'source' ? (
+                            {selected.is_owner && editingCell?.entryId === entry.id && editingCell.field === 'source' ? (
                               <input
                                 title="编辑原文术语"
                                 value={editingValue}
@@ -347,7 +347,7 @@ export default function GlossariesPage() {
                                 className="w-full rounded border border-gray-300 px-2 py-1 text-sm"
                                 autoFocus
                               />
-                            ) : (
+                            ) : selected.is_owner ? (
                               <button
                                 type="button"
                                 onClick={() => startEditCell(entry, 'source')}
@@ -355,10 +355,12 @@ export default function GlossariesPage() {
                               >
                                 {entry.source}
                               </button>
+                            ) : (
+                              <span className="block px-1 py-1">{entry.source}</span>
                             )}
                           </td>
                           <td className="px-4 py-2.5 text-gray-900">
-                            {editingCell?.entryId === entry.id && editingCell.field === 'target' ? (
+                            {selected.is_owner && editingCell?.entryId === entry.id && editingCell.field === 'target' ? (
                               <input
                                 title="编辑译文术语"
                                 value={editingValue}
@@ -377,7 +379,7 @@ export default function GlossariesPage() {
                                 className="w-full rounded border border-gray-300 px-2 py-1 text-sm"
                                 autoFocus
                               />
-                            ) : (
+                            ) : selected.is_owner ? (
                               <button
                                 type="button"
                                 onClick={() => startEditCell(entry, 'target')}
@@ -385,6 +387,8 @@ export default function GlossariesPage() {
                               >
                                 {entry.target}
                               </button>
+                            ) : (
+                              <span className="block px-1 py-1">{entry.target}</span>
                             )}
                           </td>
                           <td className="px-4 py-2.5">

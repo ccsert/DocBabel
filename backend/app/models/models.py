@@ -78,8 +78,8 @@ class TranslationTask(Base):
     # translation params
     lang_in: Mapped[str] = mapped_column(String(16), nullable=False)
     lang_out: Mapped[str] = mapped_column(String(16), nullable=False)
-    model_id: Mapped[int | None] = mapped_column(ForeignKey("custom_models.id"), nullable=True)
-    glossary_id: Mapped[int | None] = mapped_column(ForeignKey("glossary_sets.id"), nullable=True)
+    model_id: Mapped[int | None] = mapped_column(ForeignKey("custom_models.id", ondelete="SET NULL"), nullable=True)
+    glossary_id: Mapped[int | None] = mapped_column(ForeignKey("glossary_sets.id", ondelete="SET NULL"), nullable=True)
     pages: Mapped[str | None] = mapped_column(String(256), nullable=True)
     extra_body: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 

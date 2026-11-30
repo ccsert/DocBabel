@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { filesApi, tasksApi, type BatchFileType } from '../api';
+import { downloadTaskFile, formatDuration, getBlobErrorDetail, previewTaskFile } from '../utils/files';
 import { Archive, Calendar, Download, Eye, Search, CheckSquare, Square } from 'lucide-react';
 
 interface FileItem {
@@ -14,35 +15,10 @@ interface FileItem {
   output_dual_filename: string | null;
 }
 
-function formatDuration(seconds: number | null) {
-  if (!seconds || seconds <= 0) return '秒完成/未记录';
-  if (seconds < 60) return `${Math.round(seconds)} 秒`;
-  const minutes = Math.floor(seconds / 60);
-  const remain = Math.round(seconds % 60);
-  if (minutes < 60) return `${minutes} 分 ${remain} 秒`;
-  const hours = Math.floor(minutes / 60);
-  return `${hours} 小时 ${minutes % 60} 分`;
-}
-
-async function getBlobErrorDetail(err: unknown, fallback: string) {
-  const apiError = err as { response?: { data?: Blob } };
-  const blob = apiError.response?.data;
-  if (!(blob instanceof Blob)) return fallback;
-
-  try {
-    const payload = JSON.parse(await blob.text()) as { detail?: string | { message?: string } };
-    if (typeof payload.detail === 'string') return payload.detail;
-    if (payload.detail?.message) return payload.detail.message;
-  } catch {
-    return fallback;
-  }
-
-  return fallback;
-}
-
 export default function FilesPage() {
   const [files, setFiles] = useState<FileItem[]>([]);
-  const [q, setQ] = useState('');
+  const [searchValue, setSearchValue] = useState('');
+  const [query, setQuery] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [loading, setLoading] = useState(false);
@@ -55,7 +31,7 @@ export default function FilesPage() {
     setLoading(true);
     try {
       const res = await filesApi.list({
-        q: q || undefined,
+        q: query || undefined,
         start_date: startDate || undefined,
         end_date: endDate || undefined,
       });
@@ -63,7 +39,7 @@ export default function FilesPage() {
     } finally {
       setLoading(false);
     }
-  }, [endDate, q, startDate]);
+  }, [endDate, query, startDate]);
 
   useEffect(() => {
     void fetchFiles();
@@ -86,33 +62,16 @@ export default function FilesPage() {
   }, [selectableTaskIds]);
 
   const handleDownload = async (taskId: number, type: 'mono' | 'dual', filename: string) => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(taskId, type);
     try {
-      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw new Error('下载失败');
-      const blob = await r.blob();
-      const obj = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = obj;
-      const stem = filename.replace(/\.[^.]+$/, '');
-      a.download = `${stem}_${type === 'mono' ? '译文' : '双语'}.pdf`;
-      a.click();
-      URL.revokeObjectURL(obj);
+      await downloadTaskFile(taskId, type, filename);
     } catch {
       alert('文件下载失败，请重试');
     }
   };
 
   const handlePreview = async (taskId: number, type: 'mono' | 'dual') => {
-    const token = localStorage.getItem('token');
-    const url = tasksApi.downloadUrl(taskId, type);
     try {
-      const r = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-      if (!r.ok) throw new Error('预览失败');
-      const blob = new Blob([await r.blob()], { type: 'application/pdf' });
-      const u = URL.createObjectURL(blob);
-      window.open(u, '_blank');
+      await previewTaskFile(taskId, type);
     } catch {
       alert('文件预览失败，请重试');
     }
@@ -153,6 +112,15 @@ export default function FilesPage() {
     }
   };
 
+  const handleSearchSubmit = () => {
+    const trimmed = searchValue.trim();
+    if (trimmed === query) {
+      void fetchFiles();
+    } else {
+      setQuery(trimmed);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
@@ -171,8 +139,14 @@ export default function FilesPage() {
         <label className="relative block">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
           <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
+            value={searchValue}
+            onChange={(e) => setSearchValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleSearchSubmit();
+              }
+            }}
             title="文件名搜索"
             placeholder="按文档名称搜索"
             className="w-full rounded-lg border border-gray-300 py-2 pl-9 pr-3 text-sm"
@@ -180,7 +154,7 @@ export default function FilesPage() {
         </label>
         <input type="date" title="开始日期" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
         <input type="date" title="结束日期" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="rounded-lg border border-gray-300 px-3 py-2 text-sm" />
-        <button type="button" onClick={fetchFiles} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">
+        <button type="button" onClick={handleSearchSubmit} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700">
           查询
         </button>
       </div>
